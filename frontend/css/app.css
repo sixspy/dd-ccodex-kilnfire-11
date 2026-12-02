@@ -78,6 +78,10 @@ ul { margin: 8px 0 0 18px; color: var(--muted); }
 }
 .table-wrap { overflow-x: auto; }
 button.primary:disabled { opacity: .5; cursor: not-allowed; }
+.row-retired { background: rgba(220, 38, 38, 0.10); }
+.row-retired td { border-bottom-color: rgba(220, 38, 38, 0.35); }
+.load-state { margin: 10px 0 4px; font-size: 13px; }
+.load-state code, .panel code { background: #0c0a09; border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; font-size: 12px; }
 @media (max-width: 720px) {
   header { flex-direction: column; align-items: flex-start; gap: 8px; }
   nav button { font-size: 12px; padding: 5px 8px; }

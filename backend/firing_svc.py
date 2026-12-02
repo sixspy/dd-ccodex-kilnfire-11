@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from backend import auth, db
-from backend import kiln_svc, stubs_humidity, stubs_thermo
+from backend import kiln_svc, locks_svc, stubs_humidity, stubs_thermo
 
 router = APIRouter(prefix="/api/firings", tags=["firings"])
 
@@ -19,6 +19,10 @@ class FiringIn(BaseModel):
     run_no: str
     target_peak_c: float = Field(gt=400, lt=1500)
     note: str = ""
+
+
+class RetireIn(BaseModel):
+    reason: str = ""
 
 
 @router.get("")
@@ -91,6 +95,49 @@ def create_firing(body: FiringIn, user=Depends(auth.current_user)):
         conn.close()
 
 
+@router.post("/{firing_id}/retire")
+def retire_firing(firing_id: int, body: RetireIn | None = None, user=Depends(auth.current_user)):
+    """停用窑次档案（kilnfire-11 甲路径）。
+
+    与装窑写口共用 ``BEGIN IMMEDIATE`` 串行临界区：停用态的条件迁移与
+    审计/争用痕在同一事务提交。停用一旦提交，装窑口同事务复读必见
+    ``state='retired'`` 并拒绝正式装窑行——不存在「停用已落而装窑仍成」
+    的无锁双成窗口。不设影子装窑簿（本轮钉死甲路径，禁半写两路）。
+    """
+    reason = (body.reason if body is not None else "") or ""
+    conn = db.connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = db.one(conn, "SELECT * FROM firings WHERE id=?", (firing_id,))
+        if not row:
+            conn.rollback()
+            raise HTTPException(status_code=404, detail="窑次不存在")
+        if row["state"] == "retired":
+            conn.rollback()
+            raise HTTPException(status_code=409, detail="窑次已停用，请勿重复停用")
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "UPDATE firings SET state='retired', retired_at=?, retire_reason=? WHERE id=?",
+            (now, reason, firing_id),
+        )
+        db.audit(
+            conn,
+            user["username"],
+            "firing.retire",
+            f"firing:{firing_id}",
+            {"run_no": row["run_no"], "reason": reason, "from_state": row["state"]},
+        )
+        locks_svc.record_contention_trace(
+            conn, locks_svc.f11_mutex_key(firing_id), user["username"], "won"
+        )
+        conn.commit()
+        return db.one(conn, "SELECT * FROM firings WHERE id=?", (firing_id,))
+    except HTTPException:
+        raise
+    finally:
+        conn.close()
+
+
 @router.post("/{firing_id}/start")
 def start_firing(firing_id: int, user=Depends(auth.current_user)):
     """起烧要求测温仪空桩已接通；湿度空桩须可读（禁缓存顶替）。"""
@@ -99,6 +146,8 @@ def start_firing(firing_id: int, user=Depends(auth.current_user)):
         row = db.one(conn, "SELECT * FROM firings WHERE id=?", (firing_id,))
         if not row:
             raise HTTPException(status_code=404, detail="窑次不存在")
+        if row["state"] == "retired":
+            raise HTTPException(status_code=409, detail="窑次已停用，禁止起烧")
         if row["state"] not in {"draft", "ready"}:
             raise HTTPException(status_code=400, detail="当前状态不可起烧")
         if not stubs_thermo.is_connected(conn):

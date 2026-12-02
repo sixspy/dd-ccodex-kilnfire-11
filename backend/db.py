@@ -25,7 +25,22 @@ def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    # kilnfire-11：停用/装窑争用下给写事务留足锁等待，避免压测误报 database is locked
+    conn.execute("PRAGMA busy_timeout=8000")
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """对现网库卷做只增不删的列迁移（kilnfire-11 停用窑次）。
+
+    旧库 firings 无停用戳列；ALTER TABLE ADD COLUMN 保留全部既有行，
+    签入/库卷维持现网，不重建、不清空。
+    """
+    firing_cols = {row[1] for row in conn.execute("PRAGMA table_info(firings)")}
+    if "retired_at" not in firing_cols:
+        conn.execute("ALTER TABLE firings ADD COLUMN retired_at TEXT")
+    if "retire_reason" not in firing_cols:
+        conn.execute("ALTER TABLE firings ADD COLUMN retire_reason TEXT")
 
 
 def init_schema(conn: sqlite3.Connection | None = None) -> None:
@@ -163,6 +178,7 @@ def init_schema(conn: sqlite3.Connection | None = None) -> None:
         );
         """
     )
+    _migrate(c)
     c.commit()
     if own:
         c.close()
